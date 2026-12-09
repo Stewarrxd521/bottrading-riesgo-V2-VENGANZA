@@ -202,10 +202,10 @@ SYMBOLS_CACHE_FILE   = os.getenv(
 SYMBOL_REFRESH_HOURS = int(os.getenv("SYMBOL_REFRESH_HOURS", "12"))
 
 # ── Vigilancia continua (sin ciclos de filtrado ni sleeps de detección) ───────
-# UNA sola conexión WebSocket permanente (WS.py):
-#   • !ticker@arr    → cambio 24h + open 24h de TODOS los símbolos (~1 s)
-#   • !markPrice@arr → precio de TODOS los símbolos (1 s)
-#   • <sym>@bookTicker (ms) → solo para los símbolos del RADAR
+# Dos conexiones WebSocket permanentes de Binance USDⓈ-M Futures (WS.py):
+#   /market: • !ticker@arr    → cambio 24h + último precio de TODOS los símbolos (~1 s)
+#            • !markPrice@arr → mark price de TODOS (respaldo; se basa en el índice spot)
+#   /public: • <sym>@bookTicker (ms) → precio real del contrato, solo para el RADAR
 # Radar = símbolos con cambio >= MIN_GAIN_FILTER (o con posición abierta).
 # Cada tick de un símbolo del radar dispara su evaluación (entradas/TP/SL).
 MIN_GAIN_FILTER        = float(os.getenv("MIN_GAIN_FILTER",        "20"))   # % 24h para entrar al radar
@@ -1131,7 +1131,8 @@ class TradingBot:
     # ── Precio / cambio en vivo ───────────────────────────────────────────────
 
     def _price_for(self, symbol: str) -> Optional[float]:
-        """Precio para OPERAR: mid del bookTicker (o mark) con antigüedad máxima
+        """Precio para OPERAR (futuros USDⓈ-M): mid del bookTicker (/public); si
+        está callado, último precio negociado; el mark solo como último recurso; antigüedad máxima
         PRICE_MAX_AGE_S; si no hay, último precio del ticker 24h con la misma
         regla. None = no operar con un dato viejo."""
         pc = self.price_cache
@@ -1157,11 +1158,13 @@ class TradingBot:
         e = pc.price_cache.get(symbol)
         if e:
             return e[0]
-        m = pc.mark_cache.get(symbol)
-        if m:
-            return m[0]
+        # Último precio negociado del contrato antes que el mark price
+        # (el mark se calcula con el índice spot).
         t = pc.ticker_cache.get(symbol)
-        return t.last_price if t else 0.0
+        if t and t.last_price > 0:
+            return t.last_price
+        m = pc.mark_cache.get(symbol)
+        return m[0] if m else 0.0
 
     def _change_for(self, symbol: str, price: float) -> float:
         """% de cambio 24h en vivo: (precio / open24h - 1) con el precio del tick.

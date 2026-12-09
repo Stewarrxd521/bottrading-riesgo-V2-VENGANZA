@@ -63,6 +63,9 @@ BINANCE_API_SECRET=tu_api_secret
 | `KLINE_WS_COMPRESSION` | `false` | Compresión deflate en las conexiones de velas (menos tráfico, más CPU). |
 | `KLINE_ALLOW_NO_DATA` | `false` | Si es `true`, permite entrar cuando aún no hay vela cerrada reciente. |
 | `KLINE_STREAMS_PER_CONN` | `1024` | Máximo de símbolos por conexión; solo si se supera se abre otra para el mismo intervalo. |
+| `WS_FSTREAM_URL` | `wss://fstream.binance.com/market/stream` | WebSocket de futuros para markPrice, ticker y velas. |
+| `WS_FSTREAM_PUBLIC_URL` | `wss://fstream.binance.com/public/stream` | WebSocket de futuros para `bookTicker` (precio en vivo del contrato). Binance solo lo sirve en `/public`. |
+| `WS_LAST_FRESH_S` | `5` | Si el bookTicker está callado, se usa el último precio negociado de futuros mientras tenga menos de estos segundos; después, el mark price. |
 | `STATE_FILE` | `/tmp/bottradingriesgo_state.json` | Archivo usado para compartir el último estado útil entre reinicios/workers. |
 
 ## Ejecutar local
