@@ -127,7 +127,25 @@ _SCAN_SECS     = float(os.environ.get("WS_TICKER_SCAN_SECS", "300"))
 _SCAN_WINDOW_S = float(os.environ.get("WS_TICKER_SCAN_WINDOW_S", "10"))
 _PERIODIC_SCAN = _ALL_MARKET_ENABLED and _SCAN_SECS > 0
 
-_WS_BASE_URL = os.environ.get("WS_FSTREAM_URL", "wss://fstream.binance.com/market/stream")
+# Binance separó los WebSockets de USDⓈ-M Futures por tipo de dato (las URLs
+# viejas /ws y /stream dejaron de existir el 2026-04-23):
+#   • /public → datos de alta frecuencia: <symbol>@bookTicker y depth.
+#   • /market → el resto: markPrice, ticker, kline, aggTrade…
+# Un SUBSCRIBE a bookTicker en /market NO devuelve nada. Antes todo iba a
+# /market, así que el bookTicker nunca llegaba y el precio "en vivo" era el
+# MARK PRICE (calculado a partir del índice de precios SPOT), no el precio
+# al que realmente se negocia el contrato de futuros.
+_WS_ROUTE_URLS = {
+    "market": os.environ.get("WS_FSTREAM_URL", "wss://fstream.binance.com/market/stream"),
+    "public": os.environ.get("WS_FSTREAM_PUBLIC_URL", "wss://fstream.binance.com/public/stream"),
+}
+_WS_BASE_URL = _WS_ROUTE_URLS["market"]   # compatibilidad
+
+
+def _route_of(stream: str) -> str:
+    """Conexión (/public o /market) a la que pertenece un stream."""
+    s = stream.lower()
+    return "public" if ("@bookticker" in s or "@depth" in s or s == "!bookticker") else "market"
 
 # Mientras el bookTicker de un símbolo esté más fresco que esto, el mark
 # price NO pisa el mid en price_cache (antes el precio "bailaba" entre mid
@@ -135,6 +153,10 @@ _WS_BASE_URL = os.environ.get("WS_FSTREAM_URL", "wss://fstream.binance.com/marke
 # bid/ask NO cambió, así que el mid sigue vigente: el mark solo "toca" el
 # timestamp para que el precio no parezca viejo en un libro quieto.
 _BOOK_FRESH_S = float(os.environ.get("WS_BOOK_FRESH_S", "15"))
+
+# Último precio negociado (ticker 24h, ~1 s) más viejo que esto ya no manda
+# sobre el mark price como respaldo del bookTicker.
+_LAST_FRESH_S = float(os.environ.get("WS_LAST_FRESH_S", "5"))
 
 # Binance desconecta una conexión que manda más de 10 mensajes/s. Los
 # SUBSCRIBE/UNSUBSCRIBE se agrupan (debounce) y se espacian entre sí.
@@ -215,22 +237,40 @@ class SymbolWebSocketPriceCache:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
         # Serialización de SUBSCRIBE/UNSUBSCRIBE
-        self._sub_lock: Optional[asyncio.Lock] = None      # se crea perezoso DENTRO del loop del WS
+        self._sub_lock: Optional[dict] = None   # route -> asyncio.Lock, se crea perezoso DENTRO del loop del WS
         self._sync_flag_lock = threading.Lock()
         self._sync_scheduled = False
 
-        # Socket único y estado de suscripción
-        self._ws = None
-        self._ws_ready = threading.Event()
+        # Un socket por ruta de Binance (/market y /public) y su estado de
+        # suscripción. _ws/_ws_ready/_subscribed siguen apuntando a /market
+        # por compatibilidad.
+        self._routes = tuple(_WS_ROUTE_URLS)
+        self._ws_by: dict[str, object] = {r: None for r in self._routes}
+        self._ready_by: dict[str, threading.Event] = {r: threading.Event() for r in self._routes}
+        self._subscribed_by: dict[str, set[str]] = {r: set() for r in self._routes}
         self._scan_active = False                # ventana de búsqueda (streams de todo el mercado)
         self.scans = 0
         self.last_scan_at = 0.0
-        self._subscribed: set[str] = set()   # nombres de stream ya suscritos
         self._req_id = 0
 
         self.connection_stats: dict[str, dict] = {
-            "stream": {"reconnects": 0, "last_error": None, "connected_since": None},
+            r: {"reconnects": 0, "last_error": None, "connected_since": None}
+            for r in self._routes
         }
+        self.connection_stats["stream"] = self.connection_stats["market"]   # compatibilidad
+
+    # Compatibilidad: la conexión "principal" es /market.
+    @property
+    def _ws(self):
+        return self._ws_by["market"]
+
+    @property
+    def _ws_ready(self) -> threading.Event:
+        return self._ready_by["market"]
+
+    @property
+    def _subscribed(self) -> set[str]:
+        return set().union(*self._subscribed_by.values())
 
     # ──────────────────────────────────────────────────────────────────────
     # Utilidades internas
@@ -280,30 +320,37 @@ class SymbolWebSocketPriceCache:
         self._req_id += 1
         await ws.send(_json_std.dumps({"method": method, "params": params, "id": self._req_id}))
 
-    async def _sync_subscriptions(self):
-        """Alinea las suscripciones del socket con la lista de símbolos
-        actual, mandando solo las diferencias.
+    async def _sync_subscriptions(self, route: str | None = None):
+        """Alinea las suscripciones de los sockets con la lista de símbolos
+        actual, mandando solo las diferencias. Sin `route`, sincroniza las
+        dos conexiones (/market y /public); cada stream va a la suya.
 
-        - SERIALIZADO con un asyncio.Lock: dos sincronizaciones nunca corren a
-          la vez (antes podían duplicar SUBSCRIBE o pisarse el set _subscribed).
+        - SERIALIZADO con un asyncio.Lock por conexión: dos sincronizaciones
+          nunca corren a la vez sobre el mismo socket.
         - LIMITADO: los comandos se trocean y se espacian _SUB_CHUNK_GAP_S para
           no pasar nunca de 10 mensajes/s (Binance cierra la conexión).
-        - _subscribed solo se actualiza para lo que realmente se envió.
+        - _subscribed_by solo se actualiza para lo que realmente se envió.
         """
+        routes = (route,) if route else self._routes
+        wanted_all = self._desired_streams()
+        for r in routes:
+            await self._sync_route(r, {st for st in wanted_all if _route_of(st) == r})
+
+    async def _sync_route(self, route: str, wanted: set[str]):
         if self._sub_lock is None:
-            self._sub_lock = asyncio.Lock()
-        async with self._sub_lock:
-            ws = self._ws
+            self._sub_lock = {r: asyncio.Lock() for r in self._routes}
+        async with self._sub_lock[route]:
+            ws = self._ws_by[route]
             if ws is None:
                 return
-            wanted = self._desired_streams()
-            to_add = sorted(wanted - self._subscribed)
-            to_del = sorted(self._subscribed - wanted)
+            subscribed = self._subscribed_by[route]
+            to_add = sorted(wanted - subscribed)
+            to_del = sorted(subscribed - wanted)
 
             sent = False
             for method, items in (("SUBSCRIBE", to_add), ("UNSUBSCRIBE", to_del)):
                 for i in range(0, len(items), _SUB_CHUNK_SIZE):
-                    if self._ws is not ws:      # se reconectó mientras tanto: el alta completa la hace _stream_loop
+                    if self._ws_by[route] is not ws:   # se reconectó mientras tanto: el alta completa la hace _stream_loop
                         return
                     if sent:
                         await asyncio.sleep(_SUB_CHUNK_GAP_S)
@@ -311,14 +358,14 @@ class SymbolWebSocketPriceCache:
                     await self._send_chunk(ws, method, part)
                     sent = True
                     if method == "SUBSCRIBE":
-                        self._subscribed.update(part)
+                        subscribed.update(part)
                     else:
-                        self._subscribed.difference_update(part)
+                        subscribed.difference_update(part)
 
             if to_add:
-                print(f"➕ [WS] SUBSCRIBE {len(to_add)} stream(s): {to_add[:4]}{'…' if len(to_add) > 4 else ''}")
+                print(f"➕ [WS/{route}] SUBSCRIBE {len(to_add)} stream(s): {to_add[:4]}{'…' if len(to_add) > 4 else ''}")
             if to_del:
-                print(f"➖ [WS] UNSUBSCRIBE {len(to_del)} stream(s)")
+                print(f"➖ [WS/{route}] UNSUBSCRIBE {len(to_del)} stream(s)")
 
     async def _debounced_sync(self):
         await asyncio.sleep(_SUB_DEBOUNCE_S)          # agrupa ráfagas de ensure_symbols()
@@ -348,28 +395,50 @@ class SymbolWebSocketPriceCache:
         except Exception:
             pass
 
-    def _store_price(self, symbol: str, price: float, now: float):
-        """Mark price. Siempre va a mark_cache; a price_cache solo si el
-        bookTicker del símbolo NO está fresco (el mid manda sobre el mark)."""
-        if not symbol or not math.isfinite(price) or price <= 0:
-            return
+    def _fallback_price_locked(self, symbol: str, now: float) -> tuple[float, str] | None:
+        """Precio de FUTUROS a usar cuando el bookTicker no está fresco, por
+        orden de preferencia (llamar con el lock tomado):
+          1. mid del bookTicker fresco (precio negociable real del contrato),
+          2. último precio NEGOCIADO del contrato (campo "c" del ticker 24h),
+          3. mark price (último recurso: se calcula con el índice de precios
+             SPOT de varios exchanges, así que puede despegarse del precio
+             real de futuros en movimientos fuertes)."""
+        book = self.book_cache.get(symbol)
+        if book is not None and (now - book[2]) <= _BOOK_FRESH_S:
+            return (book[0] + book[1]) / 2.0, "book"
+        t = self.ticker_cache.get(symbol)
+        if t is not None and t.last_price > 0 and (now - t.ts) <= _LAST_FRESH_S:
+            return t.last_price, "last"
+        m = self.mark_cache.get(symbol)
+        if m is not None:
+            return m[0], "mark"
+        return None
+
+    def _refresh_price(self, symbol: str, now: float, kind: str, notify: bool = True) -> None:
+        """Recalcula price_cache[symbol] con _fallback_price_locked y avisa
+        si cambió. Sin mensajes de book = el best bid/ask no se movió: el
+        mid sigue vigente y solo se "toca" el timestamp."""
         changed = False
         with self._price_cv:
-            self.mark_cache[symbol] = (price, now)
-            book = self.book_cache.get(symbol)
-            if book is not None and (now - book[2]) <= _BOOK_FRESH_S:
-                # Libro vivo: se conserva el mid, solo se "toca" el timestamp
-                # (sin mensajes de book = el best bid/ask no se movió).
-                mid = (book[0] + book[1]) / 2.0
-                self.price_cache[symbol] = (mid, now)
-            else:
-                prev = self.price_cache.get(symbol)
-                self.price_cache[symbol] = (price, now)
-                changed = prev is None or prev[0] != price
+            best = self._fallback_price_locked(symbol, now)
+            if best is None:
+                return
+            prev = self.price_cache.get(symbol)
+            self.price_cache[symbol] = (best[0], now)
+            changed = prev is None or prev[0] != best[0]
             self._price_cv.notify_all()
+        if changed and notify:
+            self._notify(symbol, kind)
+
+    def _store_price(self, symbol: str, price: float, now: float):
+        """Mark price. Siempre va a mark_cache; a price_cache solo si no hay
+        ni bookTicker fresco ni último precio negociado fresco."""
+        if not symbol or not math.isfinite(price) or price <= 0:
+            return
+        with self._price_cv:
+            self.mark_cache[symbol] = (price, now)
         self.mark_ticks += 1
-        if changed:
-            self._notify(symbol, "mark")
+        self._refresh_price(symbol, now, "mark")
 
     def _store_book_ticker(self, symbol: str, bid: float, ask: float, now: float):
         """bookTicker: mejor bid/ask en tiempo real. Se guarda el par crudo y
@@ -447,15 +516,18 @@ class SymbolWebSocketPriceCache:
                     open_24h=_safe_float(payload, "o"),
                 )
             self.ticker_ticks += 1
+            # El último precio negociado del contrato manda sobre el mark
+            # cuando el bookTicker está callado.
+            self._refresh_price(symbol, now, "ticker", notify=False)
             self._notify(symbol, "ticker")
 
     # ──────────────────────────────────────────────────────────────────────
-    # Conexión única con reconexión
+    # Conexiones (/market y /public) con reconexión
     # ──────────────────────────────────────────────────────────────────────
 
-    def _ws_connect(self):
+    def _ws_connect(self, route: str = "market"):
         return websockets.connect(
-            _WS_BASE_URL,
+            _WS_ROUTE_URLS[route],
             ping_interval=20,
             ping_timeout=20,
             close_timeout=5,
@@ -464,28 +536,29 @@ class SymbolWebSocketPriceCache:
             compression="deflate",   # recorta mucho el tráfico de !markPrice@arr
         )
 
-    async def _stream_loop(self):
-        """Mantiene UNA conexión viva. El backoff sólo crece ante fallos
-        reales y se resetea en cuanto la conexión se sostiene: antes,
-        `consecutive_errors` no se reseteaba nunca en operación normal y
-        el retardo se quedaba clavado en 60 s."""
+    async def _stream_loop(self, route: str = "market"):
+        """Mantiene viva la conexión de UNA ruta (/market o /public). El
+        backoff sólo crece ante fallos reales y se resetea en cuanto la
+        conexión se sostiene."""
         reconnect_delay = 1.0
         consecutive_errors = 0
+        stats = self.connection_stats[route]
+        ready = self._ready_by[route]
 
         while self.running:
             connected_at = 0.0
             try:
-                async with self._ws_connect() as ws:
-                    self._ws = ws
-                    self._subscribed = set()
+                async with self._ws_connect(route) as ws:
+                    self._ws_by[route] = ws
+                    self._subscribed_by[route] = set()
                     connected_at = time.time()
-                    self.connection_stats["stream"]["connected_since"] = connected_at
+                    stats["connected_since"] = connected_at
 
-                    await self._sync_subscriptions()
-                    self._ws_ready.set()
+                    await self._sync_subscriptions(route)
+                    ready.set()
                     print(
-                        f"✅ [WS] Conectado — {len(self._subscribed)} stream(s)"
-                        f"{' (incluye mercado completo)' if _ALL_MARKET_ENABLED else ''}"
+                        f"✅ [WS/{route}] Conectado — {len(self._subscribed_by[route])} stream(s)"
+                        f"{' (incluye mercado completo)' if route == 'market' and _ALL_MARKET_ENABLED else ''}"
                     )
 
                     # Reset inmediato: la conexión se estableció y las
@@ -504,10 +577,10 @@ class SymbolWebSocketPriceCache:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                self._ws_ready.clear()
-                self._ws = None
-                self.connection_stats["stream"]["last_error"] = str(e)
-                self.connection_stats["stream"]["reconnects"] += 1
+                ready.clear()
+                self._ws_by[route] = None
+                stats["last_error"] = str(e)
+                stats["reconnects"] += 1
 
                 if not self.running:
                     break
@@ -522,11 +595,11 @@ class SymbolWebSocketPriceCache:
                     consecutive_errors += 1
                     reconnect_delay = min(reconnect_delay * 1.5, 15.0)
 
-                print(f"🔴 [WS] Error: {e} — reconectando en {reconnect_delay:.1f}s (racha #{consecutive_errors})")
+                print(f"🔴 [WS/{route}] Error: {e} — reconectando en {reconnect_delay:.1f}s (racha #{consecutive_errors})")
                 await asyncio.sleep(reconnect_delay)
             finally:
-                self._ws_ready.clear()
-                self._ws = None
+                ready.clear()
+                self._ws_by[route] = None
 
     async def _scan_loop(self):
         """Abre los streams de todo el mercado durante _SCAN_WINDOW_S cada
@@ -540,10 +613,10 @@ class SymbolWebSocketPriceCache:
             self._scan_active = True
             self.scans += 1
             self.last_scan_at = time.time()
-            await self._sync_subscriptions()
+            await self._sync_subscriptions("market")
             await asyncio.sleep(_SCAN_WINDOW_S)
             self._scan_active = False
-            await self._sync_subscriptions()
+            await self._sync_subscriptions("market")
             await asyncio.sleep(max(1.0, _SCAN_SECS - _SCAN_WINDOW_S))
 
     # ──────────────────────────────────────────────────────────────────────
@@ -576,7 +649,7 @@ class SymbolWebSocketPriceCache:
             # Red de seguridad: si algún símbolo seguido quedó sin
             # suscribir (p.ej. un SUBSCRIBE perdido), se re-sincroniza
             # sin tocar la conexión.
-            if stale_price and self._ws is not None and self._loop is not None:
+            if stale_price and any(self._ws_by.values()) and self._loop is not None:
                 try:
                     await self._sync_subscriptions()
                 except Exception as e:
@@ -805,7 +878,9 @@ class SymbolWebSocketPriceCache:
             "book_ticks":        self.book_ticks,
             "mark_ticks":        self.mark_ticks,
             "ticker_ticks":      self.ticker_ticks,
-            "connection_stats":  self.connection_stats,
+            "connection_stats":  {r: self.connection_stats[r] for r in self._routes},
+            "routes":            {r: {"url": _WS_ROUTE_URLS[r], "connected": self._ready_by[r].is_set(),
+                                      "streams": len(self._subscribed_by[r])} for r in self._routes},
         }
 
     # ──────────────────────────────────────────────────────────────────────
@@ -826,14 +901,15 @@ class SymbolWebSocketPriceCache:
         def submit(coro):
             self.tasks.append(asyncio.run_coroutine_threadsafe(coro, loop))
 
-        submit(self._stream_loop())
+        for route in self._routes:
+            submit(self._stream_loop(route))
         submit(self._monitor_health())
         if _PERIODIC_SCAN:
             submit(self._scan_loop())
 
         print(
             f"✅ WebSocket cache iniciado — {len(self.symbols)} símbolo(s) seguidos vía "
-            f"{_RADAR_STREAM}, 1 conexión"
+            f"{_RADAR_STREAM} (futuros: {' + '.join(_WS_ROUTE_URLS.values())})"
             f"{', + ' + _ALL_MARKET_STREAM + ' + ' + _ALL_TICKER_STREAM if _ALL_MARKET_ENABLED else ''}"
             f"{f' (búsqueda de {_SCAN_WINDOW_S:g}s cada {_SCAN_SECS:g}s)' if _PERIODIC_SCAN else ''}"
         )
@@ -842,12 +918,12 @@ class SymbolWebSocketPriceCache:
         print("🛑 Deteniendo WebSocket cache…")
         self.running = False
 
-        ws_obj = self._ws
-        if ws_obj is not None and self._loop is not None:
-            try:
-                asyncio.run_coroutine_threadsafe(ws_obj.close(), self._loop).result(timeout=5)
-            except Exception:
-                pass
+        for ws_obj in list(self._ws_by.values()):
+            if ws_obj is not None and self._loop is not None:
+                try:
+                    asyncio.run_coroutine_threadsafe(ws_obj.close(), self._loop).result(timeout=5)
+                except Exception:
+                    pass
 
         for task in self.tasks:
             try:
@@ -890,6 +966,6 @@ if __name__ == "__main__":
             now = datetime.now().strftime("%H:%M:%S")
             print(f"[{now}] conectado={s['connected']} precios={s['active_prices']} "
                   f"streams={s['subscribed_streams']} obsoletos={s['stale_symbols']} "
-                  f"reconexiones={s['connection_stats']['stream']['reconnects']}")
+                  f"reconexiones={sum(v['reconnects'] for v in s['connection_stats'].values())}")
     except KeyboardInterrupt:
         cache.stop()
