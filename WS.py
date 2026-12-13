@@ -1,44 +1,8 @@
 """
 WS.py — Caché de precios por WebSocket para Binance USDⓈ-M Futures.
 
-REESCRITO (v3) para dar precio de verdad "en ms" a cientos de símbolos a
-la vez, dentro del límite de 1024 streams/conexión de Binance.
+El ticker USDⓈ-M aporta precio negociado y cambio 24h. Libro opcional.
 
-El cambio clave respecto a la versión anterior: <symbol>@markPrice@1s y
-<symbol>@ticker sólo refrescan cada 1 s COMO MÍNIMO (es el intervalo que
-Binance genera internamente, no algo que se pueda bajar). Para tener
-frescura real de milisegundos hace falta un stream que empuje en cuanto
-cambia algo en el book, y ESE es <symbol>@bookTicker: Binance lo manda en
-tiempo real, en el instante en que se mueve el mejor bid/ask — no hay
-"intervalo" que esperar. Y ocupa UN solo stream por símbolo (antes eran
-DOS: markPrice@1s + ticker), así que cambiar a bookTicker no sólo da más
-frescura, además dejar sitio para seguir más símbolos.
-
-  ⚠️ Importante: "!bookTicker" (la versión "todos los símbolos en un solo
-  stream") dejó de ser tiempo real en diciembre de 2023 — Binance lo bajó
-  a cada 5 s. Por eso aquí se abre <symbol>@bookTicker INDIVIDUAL por
-  cada símbolo seguido (que sigue siendo tiempo real), no la versión
-  "!bookTicker" agregada.
-
-Streams:
-  • !markPrice@arr    → mark price de TODOS los símbolos (1 stream, cada
-                        1-3 s). Red de seguridad: da un precio para
-                        CUALQUIER símbolo desde el segundo cero, incluso
-                        uno que no se sigue todavía. Usado también para
-                        funding rate. Desactivable con WS_ALL_MARKET=false.
-  • !ticker@arr       → cambio 24h / high / low / volumen de TODOS los
-                        símbolos (1 stream, ~1 s). Sustituye a pedir
-                        <symbol>@ticker uno por uno.
-  • <symbol>@bookTicker → mejor bid/ask en tiempo real (sin intervalo)
-                        SOLO para los símbolos seguidos (posiciones
-                        abiertas + los que se estén resolviendo). Es la
-                        fuente de precio "fresco de verdad" que usa
-                        get_price()/wait_for_price(): se guarda el mid
-                        (bid+ask)/2 como último precio.
-
-Con esto, 600 símbolos = 600 streams de bookTicker + 2 streams globales
-= 602, bien por debajo del límite de 1024 (antes, con 2 streams por
-símbolo, 600 símbolos ni siquiera cabían: 1201 > 1024).
 
 API pública (compatible con la versión anterior):
   start() / stop()
@@ -96,33 +60,21 @@ class TickerData(NamedTuple):
 # Límite de Binance: 1024 streams por conexión combinada.
 _BINANCE_MAX_STREAMS = 1024
 
-# Stream de mercado completo (mark price). Con "@1s" refresca cada
-# segundo pero manda ~90 KB por mensaje (todos los símbolos); sin sufijo
-# refresca cada 3 s (por defecto: un tercio del tráfico). Es sólo la RED DE SEGURIDAD para un símbolo que aún
-# no tiene su propio bookTicker suscrito — la frescura real de verdad la
-# da <symbol>@bookTicker (tiempo real, ver más abajo).
+# Exploración del mercado por ticker de futuros.
+
+
 _ALL_MARKET_ENABLED  = os.environ.get("WS_ALL_MARKET", "true").lower() == "true"
-_ALL_MARKET_INTERVAL = os.environ.get("WS_ALL_MARKET_INTERVAL", "3s").lower()
-_ALL_MARKET_STREAM   = "!markPrice@arr@1s" if _ALL_MARKET_INTERVAL == "1s" else "!markPrice@arr"
+
 
 # Stream de ticker 24h de TODOS los símbolos en un único slot, en vez de
 # pedir <symbol>@ticker uno por uno (eso costaba 1 stream extra POR
 # símbolo). Mismo flag que el de arriba: son las dos redes "globales".
 _ALL_TICKER_STREAM   = "!ticker@arr"
 
-# Stream de precio de cada símbolo del radar / con posición:
-#   "bookTicker" (por defecto) → mejor bid/ask en tiempo real (TP/SL al instante).
-#   "markPrice@1s"             → 1 mensaje/s por símbolo: menos tráfico.
-_RADAR_STREAM = os.environ.get("WS_RADAR_STREAM", "bookTicker").strip() or "bookTicker"
+# Solo el modo explícito de alta frecuencia añade el libro.
+_RADAR_STREAM = "bookTicker" if os.getenv("WS_RADAR_STREAM", "").strip() == "bookTicker" else "ticker"
 
-# Búsqueda periódica (como el bot anterior): los streams de TODO el mercado
-# (!ticker@arr y !markPrice@arr) solo se abren WS_TICKER_SCAN_WINDOW_S segundos
-# cada WS_TICKER_SCAN_SECS; ahí se detectan los símbolos que entran al radar.
-# Fuera de esa ventana solo llegan los streams de los símbolos seguidos (radar
-# y posiciones): bookTicker + <symbol>@ticker (cambio 24h) + <symbol>@markPrice@1s
-# (respaldo si el libro está quieto). Mantener abiertos los de todo el mercado
-# cuesta varios MB/hora de ancho de banda de salida en Render.
-# 0 = los streams de todo el mercado siempre abiertos (detección al instante).
+
 _SCAN_SECS     = float(os.environ.get("WS_TICKER_SCAN_SECS", "300"))
 _SCAN_WINDOW_S = float(os.environ.get("WS_TICKER_SCAN_WINDOW_S", "10"))
 _PERIODIC_SCAN = _ALL_MARKET_ENABLED and _SCAN_SECS > 0
@@ -147,16 +99,9 @@ def _route_of(stream: str) -> str:
     s = stream.lower()
     return "public" if ("@bookticker" in s or "@depth" in s or s == "!bookticker") else "market"
 
-# Mientras el bookTicker de un símbolo esté más fresco que esto, el mark
-# price NO pisa el mid en price_cache (antes el precio "bailaba" entre mid
-# y mark cada segundo). Un bookTicker sin mensajes significa que el mejor
-# bid/ask NO cambió, así que el mid sigue vigente: el mark solo "toca" el
-# timestamp para que el precio no parezca viejo en un libro quieto.
 _BOOK_FRESH_S = float(os.environ.get("WS_BOOK_FRESH_S", "15"))
-
-# Último precio negociado (ticker 24h, ~1 s) más viejo que esto ya no manda
-# sobre el mark price como respaldo del bookTicker.
 _LAST_FRESH_S = float(os.environ.get("WS_LAST_FRESH_S", "5"))
+
 
 # Binance desconecta una conexión que manda más de 10 mensajes/s. Los
 # SUBSCRIBE/UNSUBSCRIBE se agrupan (debounce) y se espacian entre sí.
@@ -166,7 +111,7 @@ _SUB_CHUNK_SIZE  = int(os.environ.get("WS_SUB_CHUNK_SIZE", "100"))
 
 
 class SymbolWebSocketPriceCache:
-    """Caché de mark price + ticker 24 h por WebSocket, con suscripción
+    """Caché de contratos de futuros y ticker 24 h por WebSocket, con suscripción
     dinámica en caliente (sin reconectar).
 
     Arreglo central respecto a la versión anterior
@@ -200,9 +145,7 @@ class SymbolWebSocketPriceCache:
         self.symbols = sorted({s.upper() for s in symbols})
         self._check_limit(self.symbols)
 
-        # price_cache:  symbol -> (price, timestamp). Alimentado por
-        # bookTicker (mid bid/ask, tiempo real) con markPrice@arr como
-        # respaldo para símbolos sin bookTicker suscrito todavía.
+        # Precio del contrato y hora de su fuente.
         self.price_cache:  dict[str, tuple[float, float]] = {}
         # book_cache:   symbol -> (bid, ask, timestamp), crudo, por si se
         # necesita el spread real (p.ej. para estimar slippage) en vez
@@ -221,8 +164,7 @@ class SymbolWebSocketPriceCache:
         # 200 ms de retraso a cada apertura).
         self._price_cv = threading.Condition(self.lock)
 
-        # mark_cache: symbol -> (mark, ts). Siempre se actualiza (sirve de
-        # respaldo cuando el bookTicker está callado o no suscrito).
+        # El mark se conserva únicamente como referencia.
         self.mark_cache:   dict[str, tuple[float, float]] = {}
         self.book_ticks = 0          # contador de mensajes bookTicker (métrica)
         self.mark_ticks = 0
@@ -244,7 +186,7 @@ class SymbolWebSocketPriceCache:
         # Un socket por ruta de Binance (/market y /public) y su estado de
         # suscripción. _ws/_ws_ready/_subscribed siguen apuntando a /market
         # por compatibilidad.
-        self._routes = tuple(_WS_ROUTE_URLS)
+        self._routes = ("market", "public") if _RADAR_STREAM == "bookTicker" else ("market",)
         self._ws_by: dict[str, object] = {r: None for r in self._routes}
         self._ready_by: dict[str, threading.Event] = {r: threading.Event() for r in self._routes}
         self._subscribed_by: dict[str, set[str]] = {r: set() for r in self._routes}
@@ -278,11 +220,9 @@ class SymbolWebSocketPriceCache:
 
     @staticmethod
     def _check_limit(symbols: list[str]):
-        # 1 stream por símbolo (bookTicker, tiempo real) + 2 globales
-        # (markPrice@arr + ticker@arr). Antes eran 2 streams POR símbolo
-        # (markPrice@1s + ticker), así que este cambio también DUPLICA
-        # cuántos símbolos caben por debajo del límite de Binance.
-        needed = len(symbols) * (3 if _PERIODIC_SCAN else 1) + (2 if _ALL_MARKET_ENABLED else 0)
+        needed = len(symbols) + int(_ALL_MARKET_ENABLED)
+
+
         if needed > _BINANCE_MAX_STREAMS:
             raise ValueError(
                 f"Binance permite máximo {_BINANCE_MAX_STREAMS} streams por conexión. "
@@ -292,25 +232,19 @@ class SymbolWebSocketPriceCache:
 
     @staticmethod
     def _streams_for(symbol: str) -> list[str]:
-        # bookTicker individual = tiempo real de verdad (Binance lo manda
-        # en el instante en que cambia el mejor bid/ask, sin intervalo
-        # mínimo). Es lo que da los "ms" de frescura que markPrice@1s o
-        # ticker NUNCA pueden dar, porque esos sí tienen un intervalo
-        # mínimo fijo de 1 s en el propio servidor de Binance. Con la
-        # búsqueda periódica, el cambio 24h y el mark price de los símbolos
-        # seguidos llegan por sus propios streams (los globales están cerrados).
         sym = symbol.lower()
-        streams = [f"{sym}@{_RADAR_STREAM}"]
-        if _PERIODIC_SCAN:
-            streams += [f"{sym}@ticker", f"{sym}@markPrice@1s"]
+        streams = [f"{sym}@ticker"]
+        if _RADAR_STREAM == "bookTicker":
+            streams.append(f"{sym}@bookTicker")
         return streams
+
 
     def _desired_streams(self) -> set[str]:
         with self.lock:
             symbols_snapshot = list(self.symbols)
         wanted: set[str] = set()
         if _ALL_MARKET_ENABLED and (not _PERIODIC_SCAN or self._scan_active):
-            wanted.add(_ALL_MARKET_STREAM)
+
             wanted.add(_ALL_TICKER_STREAM)
         for sym in symbols_snapshot:
             wanted.update(self._streams_for(sym))
@@ -395,50 +329,26 @@ class SymbolWebSocketPriceCache:
         except Exception:
             pass
 
-    def _fallback_price_locked(self, symbol: str, now: float) -> tuple[float, str] | None:
-        """Precio de FUTUROS a usar cuando el bookTicker no está fresco, por
-        orden de preferencia (llamar con el lock tomado):
-          1. mid del bookTicker fresco (precio negociable real del contrato),
-          2. último precio NEGOCIADO del contrato (campo "c" del ticker 24h),
-          3. mark price (último recurso: se calcula con el índice de precios
-             SPOT de varios exchanges, así que puede despegarse del precio
-             real de futuros en movimientos fuertes)."""
-        book = self.book_cache.get(symbol)
-        if book is not None and (now - book[2]) <= _BOOK_FRESH_S:
-            return (book[0] + book[1]) / 2.0, "book"
-        t = self.ticker_cache.get(symbol)
-        if t is not None and t.last_price > 0 and (now - t.ts) <= _LAST_FRESH_S:
-            return t.last_price, "last"
-        m = self.mark_cache.get(symbol)
-        if m is not None:
-            return m[0], "mark"
-        return None
-
-    def _refresh_price(self, symbol: str, now: float, kind: str, notify: bool = True) -> None:
-        """Recalcula price_cache[symbol] con _fallback_price_locked y avisa
-        si cambió. Sin mensajes de book = el best bid/ask no se movió: el
-        mid sigue vigente y solo se "toca" el timestamp."""
-        changed = False
+    def _refresh_ticker_price(self, symbol: str, now: float):
         with self._price_cv:
-            best = self._fallback_price_locked(symbol, now)
-            if best is None:
+            book = self.book_cache.get(symbol)
+            if book and now - book[2] <= min(_BOOK_FRESH_S, _LAST_FRESH_S):
                 return
-            prev = self.price_cache.get(symbol)
-            self.price_cache[symbol] = (best[0], now)
-            changed = prev is None or prev[0] != best[0]
-            self._price_cv.notify_all()
-        if changed and notify:
-            self._notify(symbol, kind)
+            t = self.ticker_cache[symbol]
+            if t.last_price > 0 and math.isfinite(t.last_price):
+                self.price_cache[symbol] = (t.last_price, t.ts)
+                self._price_cv.notify_all()
+
 
     def _store_price(self, symbol: str, price: float, now: float):
-        """Mark price. Siempre va a mark_cache; a price_cache solo si no hay
-        ni bookTicker fresco ni último precio negociado fresco."""
+        """Mark de referencia únicamente. Nunca actualiza el precio operativo."""
+
         if not symbol or not math.isfinite(price) or price <= 0:
             return
         with self._price_cv:
             self.mark_cache[symbol] = (price, now)
         self.mark_ticks += 1
-        self._refresh_price(symbol, now, "mark")
+
 
     def _store_book_ticker(self, symbol: str, bid: float, ask: float, now: float):
         """bookTicker: mejor bid/ask en tiempo real. Se guarda el par crudo y
@@ -496,7 +406,7 @@ class SymbolWebSocketPriceCache:
             and "c" not in payload and "P" not in payload
         )
 
-        if is_book_ticker:
+        if is_book_ticker and _RADAR_STREAM == "bookTicker":
             self._store_book_ticker(
                 symbol, _safe_float(payload, "b"), _safe_float(payload, "a"), now
             )
@@ -516,9 +426,9 @@ class SymbolWebSocketPriceCache:
                     open_24h=_safe_float(payload, "o"),
                 )
             self.ticker_ticks += 1
-            # El último precio negociado del contrato manda sobre el mark
-            # cuando el bookTicker está callado.
-            self._refresh_price(symbol, now, "ticker", notify=False)
+            self._refresh_ticker_price(symbol, now)
+
+
             self._notify(symbol, "ticker")
 
     # ──────────────────────────────────────────────────────────────────────
@@ -640,7 +550,7 @@ class SymbolWebSocketPriceCache:
                         stale_ticker.append(symbol)
 
             if stale_price:
-                print(f"⚠️ [markPrice] Sin actualización ({len(stale_price)}): "
+                print(f"⚠️ [precio] Sin actualización ({len(stale_price)}): "
                       f"{stale_price[:5]}{'…' if len(stale_price) > 5 else ''}")
             if stale_ticker:
                 print(f"⚠️ [ticker24h] Sin actualización ({len(stale_ticker)}): "
@@ -726,7 +636,7 @@ class SymbolWebSocketPriceCache:
     # ──────────────────────────────────────────────────────────────────────
 
     def get_price(self, symbol: str, max_age_s: float | None = None) -> float | None:
-        """Último mark price cacheado. Si se pasa `max_age_s`, un precio
+        """Último precio del contrato cacheado. Si se pasa `max_age_s`, un precio
         más viejo que ese umbral se considera no confiable y devuelve
         None, para que el llamador no opere con un dato obsoleto."""
         with self.lock:
@@ -872,7 +782,7 @@ class SymbolWebSocketPriceCache:
             "active_prices":     active_prices,
             "active_tickers":    active_tickers,
             "subscribed_streams": subscribed,
-            "all_market_stream": _ALL_MARKET_STREAM if _ALL_MARKET_ENABLED else None,
+            "all_market_stream": _ALL_TICKER_STREAM if _ALL_MARKET_ENABLED else None,
             "connected":         self.is_connected(),
             "stale_symbols":     len(self.get_stale_symbols()),
             "book_ticks":        self.book_ticks,
@@ -909,8 +819,9 @@ class SymbolWebSocketPriceCache:
 
         print(
             f"✅ WebSocket cache iniciado — {len(self.symbols)} símbolo(s) seguidos vía "
-            f"{_RADAR_STREAM} (futuros: {' + '.join(_WS_ROUTE_URLS.values())})"
-            f"{', + ' + _ALL_MARKET_STREAM + ' + ' + _ALL_TICKER_STREAM if _ALL_MARKET_ENABLED else ''}"
+            f"{_RADAR_STREAM} (futuros: {' + '.join(_WS_ROUTE_URLS[r] for r in self._routes)})"
+            f"{', + ' + _ALL_TICKER_STREAM if _ALL_MARKET_ENABLED else ''}"
+
             f"{f' (búsqueda de {_SCAN_WINDOW_S:g}s cada {_SCAN_SECS:g}s)' if _PERIODIC_SCAN else ''}"
         )
 

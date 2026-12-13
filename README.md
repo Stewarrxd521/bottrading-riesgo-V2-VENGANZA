@@ -8,7 +8,7 @@ Aplicación web lista para Render que monitorea los ganadores de Binance USDT-M 
   - La única petición REST de datos es `exchangeInfo`, una vez al arrancar, y se guarda en disco. Si el caché tiene menos de `SYMBOL_REFRESH_HOURS`, el arranque no hace ninguna. Puede ir por un proxy (`REST_PROXY_URL`); si el proxy falla se reintenta una vez por la IP directa.
   - No se consulta ni se cambia el leverage: se usa el que ya tenga la cuenta.
   - REST solo se usa además para enviar órdenes reales (`PAPER_MODE=false` y `LIVE_TRADING=true`).
-- Precios, cambio 24h y volumen por WebSocket (`!ticker@arr`, `!markPrice@arr`, `<symbol>@bookTicker`).
+- Precios, cambio 24h y volumen por WebSocket (`!ticker@arr`, `<symbol>@ticker`, `<symbol>@bookTicker`).
 - Velas de **todos** los símbolos solo por WebSocket (`kline_ws.py`), sin backfill REST:
   - **Una conexión por intervalo** (`KLINE_INTERVALS`, por defecto `1m`) con todos los símbolos suscritos (Binance admite 1024 streams por conexión).
   - Se guardan las últimas `KLINE_HISTORY` velas cerradas por símbolo en un buffer circular de numpy: 48 bytes por vela en `float64` (28 en `float32`), frente a ~300 bytes con objetos Python. Con 819 símbolos y 1500 velas son ~60 MB por intervalo (~35 MB en `float32`).
@@ -63,9 +63,10 @@ BINANCE_API_SECRET=tu_api_secret
 | `KLINE_WS_COMPRESSION` | `false` | Compresión deflate en las conexiones de velas (menos tráfico, más CPU). |
 | `KLINE_ALLOW_NO_DATA` | `false` | Si es `true`, permite entrar cuando aún no hay vela cerrada reciente. |
 | `KLINE_STREAMS_PER_CONN` | `1024` | Máximo de símbolos por conexión; solo si se supera se abre otra para el mismo intervalo. |
-| `WS_FSTREAM_URL` | `wss://fstream.binance.com/market/stream` | WebSocket de futuros para markPrice, ticker y velas. |
+| `WS_FSTREAM_URL` | `wss://fstream.binance.com/market/stream` | WebSocket de futuros para ticker y velas. |
 | `WS_FSTREAM_PUBLIC_URL` | `wss://fstream.binance.com/public/stream` | WebSocket de futuros para `bookTicker` (precio en vivo del contrato). Binance solo lo sirve en `/public`. |
-| `WS_LAST_FRESH_S` | `5` | Si el bookTicker está callado, se usa el último precio negociado de futuros mientras tenga menos de estos segundos; después, el mark price. |
+| `WS_RADAR_STREAM` | `ticker` | Último precio negociado USDⓈ-M (campo c, ~1 s). Puede perder cruces breves de TP/SL. `bookTicker` añade el punto medio bid/ask en tiempo real y aumenta el tráfico. |
+| `WS_LAST_FRESH_S` | `5` | Edad máxima del mensaje de ticker, limitada además por PRICE_MAX_AGE_S. Sin cotización válida se suspenden las decisiones automáticas. Nunca se sustituye por mark o spot. |
 | `STATE_FILE` | `/tmp/bottradingriesgo_state.json` | Archivo usado para compartir el último estado útil entre reinicios/workers. |
 
 ## Ejecutar local

@@ -204,8 +204,7 @@ SYMBOL_REFRESH_HOURS = int(os.getenv("SYMBOL_REFRESH_HOURS", "12"))
 # ── Vigilancia continua (sin ciclos de filtrado ni sleeps de detección) ───────
 # Dos conexiones WebSocket permanentes de Binance USDⓈ-M Futures (WS.py):
 #   /market: • !ticker@arr    → cambio 24h + último precio de TODOS los símbolos (~1 s)
-#            • !markPrice@arr → mark price de TODOS (respaldo; se basa en el índice spot)
-#   /public: • <sym>@bookTicker (ms) → precio real del contrato, solo para el RADAR
+#   /public: • <sym>@bookTicker (opcional) → precio real del contrato, solo para el RADAR
 # Radar = símbolos con cambio >= MIN_GAIN_FILTER (o con posición abierta).
 # Cada tick de un símbolo del radar dispara su evaluación (entradas/TP/SL).
 MIN_GAIN_FILTER        = float(os.getenv("MIN_GAIN_FILTER",        "20"))   # % 24h para entrar al radar
@@ -731,7 +730,7 @@ class TradingBot:
         self.price_cache:   Optional[SymbolWebSocketPriceCache] = None
         self.kline_cache:   Optional[KlineWebSocketStream]      = None
 
-        # ── Radar (símbolos con bookTicker suscrito). Copy-on-write: SOLO el
+        # ── Radar (símbolos con ticker suscrito). Copy-on-write: SOLO el
         #    loop del bot lo reasigna; el resto (hilo WS, Flask) solo lee. ──
         self.watch: frozenset = frozenset()
 
@@ -898,7 +897,7 @@ class TradingBot:
                      "sin entradas ni cierres hasta recuperarlo")
 
         if not _ALL_MARKET_ENABLED:
-            self.log("⚠️ WS_ALL_MARKET=false: sin !ticker@arr/!markPrice@arr el bot NO puede "
+            self.log("⚠️ WS_ALL_MARKET=false: sin !ticker@arr el bot NO puede "
                      "descubrir símbolos. Pon WS_ALL_MARKET=true.")
 
         # UNA sola conexión WS permanente; el callback despierta al motor en cada tick
@@ -951,7 +950,7 @@ class TradingBot:
         self.watch = frozenset(initial)
         self.price_cache.start()
         self.log(
-            f"PriceCache iniciado: !ticker@arr + !markPrice@arr (todos los símbolos"
+            f"PriceCache iniciado: !ticker@arr (todos los símbolos"
             f"{f', {_WS._SCAN_WINDOW_S:g}s cada {_WS._SCAN_SECS:g}s' if _WS._PERIODIC_SCAN else ''}) "
             f"+ {_WS._RADAR_STREAM} para el radar (≥{MIN_GAIN_FILTER:.0f}% o posición abierta)"
         )
@@ -1131,40 +1130,25 @@ class TradingBot:
     # ── Precio / cambio en vivo ───────────────────────────────────────────────
 
     def _price_for(self, symbol: str) -> Optional[float]:
-        """Precio para OPERAR (futuros USDⓈ-M): mid del bookTicker (/public); si
-        está callado, último precio negociado; el mark solo como último recurso; antigüedad máxima
-        PRICE_MAX_AGE_S; si no hay, último precio del ticker 24h con la misma
-        regla. None = no operar con un dato viejo."""
+        """Solo precios recientes del contrato USDⓈ-M."""
         pc = self.price_cache
         if pc is None:
             return None
         now = time.time()
-        e = pc.price_cache.get(symbol)
-        if e and now - e[1] <= PRICE_MAX_AGE_S:
-            return e[0]
+        book = pc.book_cache.get(symbol)
+        if book and now - book[2] <= min(PRICE_MAX_AGE_S, _WS._BOOK_FRESH_S):
+            return (book[0] + book[1]) / 2
         t = pc.ticker_cache.get(symbol)
-        if t and t.last_price > 0 and now - t.ts <= PRICE_MAX_AGE_S:
+        if t and 0 < t.last_price < float("inf") and now - t.ts <= min(PRICE_MAX_AGE_S, _WS._LAST_FRESH_S):
             return t.last_price
         return None
 
     def _display_price(self, symbol: str) -> float:
-        """Precio para MOSTRAR: el fresco si lo hay, si no el último conocido."""
+        """Solo para mostrar se admite la última cotización conocida."""
         pc = self.price_cache
         if pc is None:
             return 0.0
-        p = self._price_for(symbol)
-        if p:
-            return p
-        e = pc.price_cache.get(symbol)
-        if e:
-            return e[0]
-        # Último precio negociado del contrato antes que el mark price
-        # (el mark se calcula con el índice spot).
-        t = pc.ticker_cache.get(symbol)
-        if t and t.last_price > 0:
-            return t.last_price
-        m = pc.mark_cache.get(symbol)
-        return m[0] if m else 0.0
+        return self._price_for(symbol) or pc.get_price(symbol) or 0.0
 
     def _change_for(self, symbol: str, price: float) -> float:
         """% de cambio 24h en vivo: (precio / open24h - 1) con el precio del tick.
@@ -1180,7 +1164,7 @@ class TradingBot:
     # ── Radar ─────────────────────────────────────────────────────────────────
 
     def _watch_add(self, symbol: str) -> None:
-        """Mete un símbolo en el radar y suscribe su bookTicker (ms). Solo desde el loop."""
+        """Mete un símbolo en el radar y suscribe su ticker. Solo desde el loop."""
         if symbol in self.watch:
             return
         self.watch = self.watch | {symbol}
@@ -1198,7 +1182,7 @@ class TradingBot:
 
     def _prune_watch(self) -> None:
         """Saca del radar lo que ya no cumple (sin posición y por debajo de
-        MIN_GAIN_FILTER - histéresis) y da de baja su bookTicker."""
+        MIN_GAIN_FILTER - histéresis) y da de baja su ticker."""
         pc = self.price_cache
         if pc is None:
             return
@@ -1973,7 +1957,7 @@ class TradingBot:
         emergencia) cierra aunque no haya precio en vivo, registrándolo al precio medio
         de entrada (PnL 0): así una posición sin cotización no queda atascada."""
         symbol = symbol.upper().strip()
-        price = self._display_price(symbol)
+        price = self._price_for(symbol) or 0.0
         if price <= 0 and force:
             with self.lock:
                 pos = self.positions.get(symbol)
@@ -3013,7 +2997,7 @@ HTML = r"""<!doctype html>
       <div class="stat"><div class="label">Latencia tick→eval</div><div class="v teal" id="latency">—</div></div>
       <div class="stat"><div class="label">Perpetuos (REST)</div><div class="v" id="allSymbols">—</div></div>
       <div class="stat"><div class="label">Universo WS</div><div class="v" id="universe">—</div></div>
-      <div class="stat"><div class="label">Radar (bookTicker)</div><div class="v teal" id="subCount">—</div></div>
+      <div class="stat"><div class="label">Radar (futuros)</div><div class="v teal" id="subCount">—</div></div>
       <div class="stat"><div class="label">En cooldown</div><div class="v warn" id="cooldownCount">—</div></div>
       <div class="stat"><div class="label">WebSocket</div><div class="v" id="rbWs">—</div></div>
       <div class="stat"><div class="label">Red de seguridad</div><div class="v" id="rbSafety">—</div></div>
