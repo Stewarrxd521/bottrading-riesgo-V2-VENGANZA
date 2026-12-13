@@ -320,3 +320,18 @@ def test_executor_url_hot_swap(monkeypatch):
     assert c.post("/api/set-executor", json={"url": ""}).get_json()["executor_url"] == ""
     assert app.bot.executor.config.executor_url == ""
     assert c.post("/api/test-executor").get_json()["ok"] is False
+
+
+def test_futures_price_expires_even_with_fresh_mark(monkeypatch):
+    import WS
+    bot = _bot()
+    pc = bot.price_cache = WS.SymbolWebSocketPriceCache([SYM])
+    now = WS.time.time()
+    pc._dispatch_event({"e": "24hrTicker", "s": SYM, "c": "105"}, now)
+    assert bot._price_for(SYM) == 105
+    monkeypatch.setattr(WS.time, "time", lambda: now + 30)
+    pc._dispatch_event({"e": "markPriceUpdate", "s": SYM, "p": "100"}, now + 30)
+    assert bot._price_for(SYM) is None
+    assert bot._display_price(SYM) == 105
+    with pytest.raises(RuntimeError, match="Todavía no hay precio"):
+        asyncio.run(bot.close_position_manual(SYM))

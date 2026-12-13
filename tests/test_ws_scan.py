@@ -2,12 +2,13 @@ import WS
 
 
 def test_global_streams_only_during_scan_window():
-    assert WS._PERIODIC_SCAN and WS._RADAR_STREAM == "bookTicker"
+    assert WS._PERIODIC_SCAN and WS._RADAR_STREAM == "ticker"
     c = WS.SymbolWebSocketPriceCache(["AAAUSDT"])
-    radar = {"aaausdt@bookTicker", "aaausdt@ticker", "aaausdt@markPrice@1s"}
+    assert c._routes == ("market",)
+    radar = {"aaausdt@ticker"}
     assert c._desired_streams() == radar
     c._scan_active = True
-    assert c._desired_streams() == radar | {WS._ALL_MARKET_STREAM, WS._ALL_TICKER_STREAM}
+    assert c._desired_streams() == radar | {WS._ALL_TICKER_STREAM}
 
 
 def test_bookticker_goes_to_public_route_and_rest_to_market():
@@ -19,12 +20,13 @@ def test_bookticker_goes_to_public_route_and_rest_to_market():
     assert WS._WS_ROUTE_URLS["market"].endswith("/market/stream")
 
 
-def test_futures_last_price_beats_mark_when_book_is_silent():
+def test_futures_last_price_beats_mark_when_book_is_silent(monkeypatch):
+    monkeypatch.setattr(WS, "_RADAR_STREAM", "bookTicker")
     c = WS.SymbolWebSocketPriceCache(["AAAUSDT"])
     now = WS.time.time()
-    # Solo mark (índice spot): se usa como último recurso.
+    # El mark nunca es una cotización operativa.
     c._dispatch_event({"e": "markPriceUpdate", "s": "AAAUSDT", "p": "100"}, now)
-    assert c.get_price("AAAUSDT") == 100.0
+    assert c.get_price("AAAUSDT") is None
     # Llega el último precio negociado del contrato: manda sobre el mark.
     c._dispatch_event({"e": "24hrTicker", "s": "AAAUSDT", "c": "105", "P": "1", "p": "1", "o": "104"}, now)
     assert c.get_price("AAAUSDT") == 105.0
